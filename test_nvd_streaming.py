@@ -9,8 +9,14 @@ import gzip
 import io
 import json
 import os
+import socket
 import tempfile
+import threading
+import time
 from unittest.mock import Mock
+
+import pytest
+import requests
 
 import nvd
 
@@ -1362,7 +1368,10 @@ class _ApiResponse:
     def iter_content(self, chunk_size=1):
         yield json.dumps(self._payload).encode()
 
-    def close(self):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
         pass
 
 
@@ -1517,6 +1526,44 @@ def test_a_trickling_response_cannot_outlast_the_budget(monkeypatch):
 
     assert clock.now - start <= 300 + nvd.API_DELTA_REQUEST_TIMEOUT
     assert len(session.calls) == 1  # a deadline is final, not retried
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9999999\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-Never-Ends: ",
+    ],
+    ids=["body", "headers"],
+)
+def test_a_real_trickling_server_cannot_outlast_the_budget(head):
+    """Over a real socket one 64 KB read, or the header read, spans many
+    trickled bytes, so checking the clock between chunks is not enough."""
+    stop = threading.Event()
+
+    def serve(server):
+        conn, _ = server.accept()
+        with conn:
+            conn.recv(65536)
+            conn.sendall(head)
+            while not stop.wait(0.05):
+                conn.sendall(b" ")
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        threading.Thread(target=serve, args=(server,), daemon=True).start()
+        url = f"http://127.0.0.1:{server.getsockname()[1]}/"
+        # Lets a broken deadline fail the test instead of hanging it.
+        threading.Timer(8, stop.set).start()
+        started = time.monotonic()
+        try:
+            with requests.Session() as session, pytest.raises(nvd.ApiDeadlineError):
+                session.trust_env = False
+                nvd._fetch_api_page_bounded(
+                    _api_crawler(session), url, {}, "trickle", started + 1.5
+                )
+            assert time.monotonic() - started < 4
+        finally:
+            stop.set()
 
 
 def test_api_delta_retries_a_transient_error(monkeypatch):

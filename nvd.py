@@ -45,7 +45,7 @@ import threading
 import time
 import gzip
 import zlib
-from concurrent.futures import Future
+from concurrent.futures import Future, wait as wait_for_futures
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
@@ -744,10 +744,10 @@ def _fetch_api_page_bounded(
 
     For API calls nothing depends on, the deadline is the only thing that
     matters: every request timeout and backoff is clipped to the time left,
-    and the body is read against the deadline too (see _read_body_by), so the
-    call returns or raises ApiDeadlineError within one request timeout of
-    `deadline` however the API misbehaves -- including a response that keeps
-    trickling bytes, which a socket timeout alone never ends.
+    and each request runs under a hard limit (see _run_by), so the call returns
+    or raises ApiDeadlineError by `deadline` however the API misbehaves --
+    including a response that keeps trickling headers or body bytes, which a
+    socket timeout alone never ends.
     _fetch_api_page's ladder is for the year fallback, where the run genuinely
     needs the data.
     """
@@ -761,26 +761,19 @@ def _fetch_api_page_bounded(
             ) from last_exc
         attempt += 1
         try:
-            resp = crawler.session.get(
-                url,
-                params=params,
-                timeout=min(API_DELTA_REQUEST_TIMEOUT, remaining),
-                stream=True,
+            session = crawler.session
+            timeout = min(API_DELTA_REQUEST_TIMEOUT, remaining)
+            status, data = _run_by(
+                deadline,
+                label,
+                lambda: _get_api_page(session, url, params, timeout, deadline, label),
             )
-            try:
-                if looks_like_block(resp):
-                    # Not worth a UA rotation: the pool is shared with the
-                    # feeds, which matter far more than this call.
-                    last_exc = RuntimeError(f"blocked HTTP {resp.status_code}")
-                    log.warning("%s attempt %s appears blocked (HTTP %s)", label, attempt, resp.status_code)
-                else:
-                    resp.raise_for_status()
-                    data = json.loads(_read_body_by(resp, deadline, label))
-                    if not isinstance(data, dict):
-                        raise ValueError("API response is not a JSON object")
-                    return data
-            finally:
-                resp.close()
+            if data is not None:
+                return data
+            # Not worth a UA rotation: the pool is shared with the feeds,
+            # which matter far more than this call.
+            last_exc = RuntimeError(f"blocked HTTP {status}")
+            log.warning("%s attempt %s appears blocked (HTTP %s)", label, attempt, status)
         except (requests.RequestException, ValueError) as exc:
             last_exc = exc
             log.warning("%s attempt %s %s: %s", label, attempt, type(exc).__name__, exc)
@@ -790,20 +783,53 @@ def _fetch_api_page_bounded(
         time.sleep(max(0.0, min(delay, deadline - time.monotonic())))
 
 
-def _read_body_by(resp: requests.Response, deadline: float, label: str) -> bytes:
-    """Read a streamed response body, giving up at `deadline`.
+def _run_by(deadline: float, label: str, func):
+    """Return func(), or raise ApiDeadlineError if it is not done by `deadline`.
 
-    The request timeout only bounds each wait for the next byte, so a server
-    that keeps a byte arriving every few seconds can hold a plain .json() call
-    open indefinitely. Checking the clock between chunks caps that at the
-    deadline plus one read timeout.
+    requests has no total timeout: its timeout only bounds each wait for the
+    next byte, and a single header or body read can span many of those. So
+    `func` runs in a daemon thread that is abandoned at the deadline. It may
+    linger on its own connection, but cannot hold up the run or its exit.
     """
-    chunks = []
-    for chunk in resp.iter_content(chunk_size=64 * 1024):
-        if time.monotonic() > deadline:
-            raise ApiDeadlineError(f"{label}: out of time reading the response body")
-        chunks.append(chunk)
-    return b"".join(chunks)
+    result: Future = Future()
+
+    def work():
+        try:
+            result.set_result(func())
+        except BaseException as exc:  # re-raised in the caller by result()
+            result.set_exception(exc)
+
+    remaining = max(0.0, deadline - time.monotonic())
+    threading.Thread(target=work, name="api-request", daemon=True).start()
+    wait_for_futures([result], timeout=remaining)
+    if not result.done():
+        raise ApiDeadlineError(f"{label}: out of time waiting for the response")
+    return result.result()
+
+
+def _get_api_page(
+    session: requests.Session,
+    url: str,
+    params: dict,
+    timeout: float,
+    deadline: float,
+    label: str,
+) -> tuple[int, dict | None]:
+    """GET one API page as (status, data); data is None if it looks blocked."""
+    with session.get(url, params=params, timeout=timeout, stream=True) as resp:
+        if looks_like_block(resp):
+            return resp.status_code, None
+        resp.raise_for_status()
+        chunks = []
+        for chunk in resp.iter_content(chunk_size=64 * 1024):
+            # _run_by has already given up by now; this ends its thread.
+            if time.monotonic() > deadline:
+                raise ApiDeadlineError(f"{label}: out of time reading the response body")
+            chunks.append(chunk)
+        data = json.loads(b"".join(chunks))
+        if not isinstance(data, dict):
+            raise ValueError("API response is not a JSON object")
+        return resp.status_code, data
 
 
 def _api_page_delay(crawler: Crawler) -> float:
