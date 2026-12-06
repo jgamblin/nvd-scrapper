@@ -21,6 +21,11 @@ name: monitor-mirror
 # the API delta keeps failing. See check_freshness.py.
 
 on:
+  # The half-hourly trigger is the Cloudflare Worker in worker/, which calls
+  # workflow_dispatch below. GitHub's scheduler left gaps of 5 to 26 hours
+  # between the runs it was asked for every 30 minutes. The schedule stays as a
+  # fallback, so the watchdogs still run now and then if the Worker or its
+  # token breaks. A run that overlaps the Worker's queues behind it.
   schedule:
     # Twice an hour, timed to the scrape. Runs dispatch at :08/:38 and publish
     # 5-16 minutes later, so :28/:58 lands after each publish and before the
