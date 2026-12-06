@@ -9,8 +9,14 @@ import gzip
 import io
 import json
 import os
+import socket
 import tempfile
+import threading
+import time
 from unittest.mock import Mock
+
+import pytest
+import requests
 
 import nvd
 
@@ -1359,6 +1365,15 @@ class _ApiResponse:
     def json(self):
         return self._payload
 
+    def iter_content(self, chunk_size=1):
+        yield json.dumps(self._payload).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        pass
+
 
 class _ApiSession:
     """Serves API pages by startIndex, or runs `behaviour` per request."""
@@ -1371,8 +1386,8 @@ class _ApiSession:
         self.clock = clock
         self.calls = []
 
-    def get(self, url, params=None, timeout=None):
-        self.calls.append({"params": params, "timeout": timeout})
+    def get(self, url, params=None, timeout=None, stream=False):
+        self.calls.append({"params": params, "timeout": timeout, "stream": stream})
         if self.behaviour:
             return self.behaviour(self, params, timeout)
         start = params["startIndex"]
@@ -1485,6 +1500,70 @@ def test_a_scaled_delta_budget_is_still_capped(monkeypatch):
     else:
         raise AssertionError("expected the capped budget to run out")
     assert clock.now - start <= nvd.API_DELTA_MAX_BUDGET_SECONDS
+
+
+def test_a_trickling_response_cannot_outlast_the_budget(monkeypatch):
+    """A socket timeout only bounds the wait for the *next* byte. A server
+    sending one every few seconds never trips it, so the body is read against
+    the deadline as well."""
+    clock = _use_clock(monkeypatch)
+
+    class Trickle(_ApiResponse):
+        def iter_content(self, chunk_size=1):
+            while True:
+                clock.now += 5  # one byte every five seconds, forever
+                yield b" "
+
+    session = _ApiSession(behaviour=lambda s, p, t: Trickle({}))
+    start = clock.now
+
+    try:
+        nvd.fetch_api_delta(_api_crawler(session), _SINCE, _UNTIL, budget_seconds=300)
+    except nvd.ApiDeadlineError as exc:
+        assert "response body" in str(exc)
+    else:
+        raise AssertionError("expected the budget to cut the trickle off")
+
+    assert clock.now - start <= 300 + nvd.API_DELTA_REQUEST_TIMEOUT
+    assert len(session.calls) == 1  # a deadline is final, not retried
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9999999\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-Never-Ends: ",
+    ],
+    ids=["body", "headers"],
+)
+def test_a_real_trickling_server_cannot_outlast_the_budget(head):
+    """Over a real socket one 64 KB read, or the header read, spans many
+    trickled bytes, so checking the clock between chunks is not enough."""
+    stop = threading.Event()
+
+    def serve(server):
+        conn, _ = server.accept()
+        with conn:
+            conn.recv(65536)
+            conn.sendall(head)
+            while not stop.wait(0.05):
+                conn.sendall(b" ")
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        threading.Thread(target=serve, args=(server,), daemon=True).start()
+        url = f"http://127.0.0.1:{server.getsockname()[1]}/"
+        # Lets a broken deadline fail the test instead of hanging it.
+        threading.Timer(8, stop.set).start()
+        started = time.monotonic()
+        try:
+            with requests.Session() as session, pytest.raises(nvd.ApiDeadlineError):
+                session.trust_env = False
+                nvd._fetch_api_page_bounded(
+                    _api_crawler(session), url, {}, "trickle", started + 1.5
+                )
+            assert time.monotonic() - started < 4
+        finally:
+            stop.set()
 
 
 def test_api_delta_retries_a_transient_error(monkeypatch):
