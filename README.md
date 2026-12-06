@@ -129,7 +129,7 @@ No baseline, an unreadable timestamp, and metadata predating `feed_timestamps` a
 
 ## Monitoring
 
-Three watchdogs run every 30 minutes from `monitor.yml`, as separate jobs, because they answer different questions and want different responses.
+Three watchdogs run every 30 minutes from `monitor.yml`, which the same Cloudflare Worker starts, as separate jobs, because they answer different questions and want different responses.
 
 | Script | Watches | Fails when |
 |---|---|---|
