@@ -13,6 +13,7 @@ import socket
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -707,6 +708,59 @@ def test_feed_min_records_tolerates_ordinary_drift():
 
 def test_feed_min_records_is_none_without_a_baseline():
     assert nvd.feed_min_records(2022, {}) is None
+
+
+def test_feed_min_records_skips_a_young_year():
+    """2027-01-01: the 2027 file held 16 records and the last run had published
+    34 (file plus modified-feed overlay), so a 50% floor of 17 failed every run
+    on an unchanged, complete file."""
+    assert nvd.feed_min_records(2027, {2027: 34}) is None
+    assert nvd.feed_min_records(2027, {2027: nvd.FEED_FLOOR_MIN_EXPECTED}) is not None
+
+
+def test_is_new_year_feed_only_for_a_young_current_year():
+    jan1 = datetime(2027, 1, 1, 3, tzinfo=timezone.utc)
+    assert nvd.is_new_year_feed(2027, {2027: 6}, today=jan1)
+    assert nvd.is_new_year_feed(2027, {}, today=jan1)
+    assert not nvd.is_new_year_feed(2027, {2027: 5000}, today=jan1)
+    assert not nvd.is_new_year_feed(2026, {2026: 6}, today=jan1)
+
+
+def test_a_new_year_file_not_yet_published_is_skipped(monkeypatch):
+    """Before NIST publishes the new year's file, every host answers 404/502.
+    That aborted every run from 00:08 to 07:38 UTC on 2027-01-01."""
+    monkeypatch.setattr(
+        nvd,
+        "_load_gzip_json_from_urls",
+        Mock(side_effect=RuntimeError("feed year=2027: HTTP 404")),
+    )
+    api = Mock()
+    monkeypatch.setattr(nvd, "fetch_year_via_api", api)
+    monkeypatch.setattr(nvd, "is_new_year_feed", lambda year, baseline: year == 2027)
+
+    crawler = nvd.build_crawler(
+        "", allow_api_fallback=False, baseline_year_counts={2027: 6}
+    )
+    assert nvd.fetch_feed(crawler, 2027) == []
+    api.assert_not_called()
+    assert crawler.years_via_api == []
+
+
+def test_a_missing_established_year_is_still_fatal(monkeypatch):
+    monkeypatch.setattr(
+        nvd,
+        "_load_gzip_json_from_urls",
+        Mock(side_effect=RuntimeError("feed year=2026: HTTP 404")),
+    )
+    crawler = nvd.build_crawler(
+        "", allow_api_fallback=False, baseline_year_counts={2026: 61147}
+    )
+    try:
+        nvd.fetch_feed(crawler, 2026)
+    except RuntimeError as exc:
+        assert "year=2026" in str(exc)
+    else:
+        raise AssertionError("a missing 2026 file must abort the run")
 
 
 def test_fetch_feed_passes_the_baseline_floor_to_the_loader():

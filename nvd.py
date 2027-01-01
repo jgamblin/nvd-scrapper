@@ -130,6 +130,16 @@ FIRST_FEED_YEAR = 2002
 # against a published baseline of 21074, because a rejected CVE leaves the
 # feed while staying in our snapshot.
 FEED_YEAR_MIN_RATIO = 0.5
+# ...and only for a year whose published count is at least this big. The
+# published count is the year file PLUS the modified-feed overlay and the API
+# delta, and for a young current year the overlay is most of it: on
+# 2027-01-01 the 2027 file built at 08:00 UTC held 16 records while the run at
+# 13:38 published 34, so every later run floored the same, unchanged file at
+# 17 and failed until NIST rebuilt it. Half of a count that small is not a
+# floor on the file. Every settled year is far above this; the current year
+# passes it within about a week of January 1, and verify_year_coverage()
+# guards the final snapshot regardless.
+FEED_FLOOR_MIN_EXPECTED = 1000
 # The clock NIST writes feed build timestamps in. They carry no offset, and
 # they are NOT UTC: on 2026-10-05 the modified feed's `timestamp` read
 # 06:00:03 while its .meta file said 06:00:05-04:00 and the HTTP
@@ -418,9 +428,28 @@ def expected_feed_size(year: int, baseline: dict[int, int]) -> int | None:
 def feed_min_records(year: int, baseline: dict[int, int]) -> int | None:
     """The fetch-time floor for a year feed, or None if it cannot be computed."""
     expected = expected_feed_size(year, baseline)
-    if not expected:
+    if not expected or expected < FEED_FLOOR_MIN_EXPECTED:
         return None
     return int(expected * FEED_YEAR_MIN_RATIO)
+
+
+def is_new_year_feed(year: int, baseline: dict[int, int], today: datetime | None = None) -> bool:
+    """True for the current year's file while it is too young to rely on.
+
+    NIST publishes nvdcve-2.0-<year>.json.gz some hours into January 1: on
+    2027-01-01 every host answered 404 or 502 for the 2027 file until about
+    08:00 UTC, and each half-hourly run in between aborted on it. A CVE-<year>
+    record published before the file exists is carried by the modified feed
+    and the API delta, which are emitted regardless, so a year this young
+    can wait for its file; verify_year_coverage() still fails the run if the
+    year's count falls. Once its published count passes
+    FEED_FLOOR_MIN_EXPECTED a missing file is fatal again, like any other.
+    """
+    today = today or datetime.now(timezone.utc)
+    if year != today.year:
+        return False
+    expected = expected_feed_size(year, baseline)
+    return not expected or expected < FEED_FLOOR_MIN_EXPECTED
 
 
 def modified_feed_urls() -> list[str]:
@@ -1063,6 +1092,14 @@ def fetch_feed(
         )
         return vulnerabilities
     except RuntimeError as feed_exc:
+        if is_new_year_feed(year, crawler.baseline_year_counts):
+            log.warning(
+                "Feed year=%s is not being served yet (%s); its records come from "
+                "the modified feed and API delta until NIST publishes the file",
+                year,
+                feed_exc,
+            )
+            return []
         if not crawler.allow_api_fallback:
             raise RuntimeError(
                 f"Feed fetch failed for year={year} and the REST API fallback is "
